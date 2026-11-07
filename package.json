@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-balance-indicator",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "private": false,
   "type": "module",
   "description": "Shows your remaining DeepSeek platform balance in the DeepSeek Harness sidebar footer.",
