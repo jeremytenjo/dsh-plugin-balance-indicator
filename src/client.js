@@ -460,21 +460,4 @@ export function apply(ctx) {
     },
     'deepseek-balance: query cache',
   );
-  ctx.effect(
-    () =>
-      ctx.slots.inject('sidebar.footer.action', () =>
-        ctx.slots.register(
-          {
-            name: 'sidebar.footer.action',
-            id: 'deepseek-balance',
-            // The shipped Plugins launcher claims the full row width, so the
-            // compact balance sits before it instead of after it.
-            order: -1,
-            locale: NS,
-          },
-          Balance,
-        ),
-      ),
-    'deepseek-balance: sidebar footer',
-  );
 }
