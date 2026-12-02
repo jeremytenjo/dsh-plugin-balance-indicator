@@ -241,10 +241,15 @@ function Balances(props) {
       boxSizing: 'border-box',
       padding: '12px 14px 10px',
       borderRadius: 16,
-      border: '1px solid var(--dsw-alias-border-l1, #454545)',
-      background: '#242424',
+      border: '1px solid rgba(255,255,255,0.10)',
+      // The rows composite their glass over the opaque sidebar; a floating
+      // dialog has nothing behind it, so it needs its own near-opaque base or
+      // the page shows straight through.
+      background: `${ROW_GLASS}, rgba(28,28,28,0.94)`,
+      backdropFilter: 'blur(24px) saturate(160%)',
+      WebkitBackdropFilter: 'blur(24px) saturate(160%)',
       color: TEXT_COLOR,
-      boxShadow: '0 8px 30px #0003',
+      boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -1px 0 rgba(0,0,0,0.18), 0 16px 48px rgba(0,0,0,0.45)',
       zIndex: 2000,
       fontFamily: 'inherit',
     },
