@@ -1,463 +1,496 @@
-/**
- * Browser half of the DeepSeek balance indicator.
- *
- * Registers one action in the left sidebar footer beside the account row. The
- * balance is a TanStack Query cache entry: it reads the loopback balance
- * route, polls on a slow interval, refreshes on focus and reconnect, and
- * exposes a manual refresh button beside the amount. Selecting the amount
- * opens the Platform usage page.
- *
- * The sidebar footer is one row shared with the shipped Plugins launcher, so
- * the action is a compact pill and renders only while the sidebar is wide.
- *
- * This file is the source; `scripts/build-client.mjs` bundles it into the
- * plugin's `client.js` so the page can load it through the module loader.
- */
-
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import * as React from 'react';
+import {createPortal} from 'react-dom';
+import paths from './paths.json';
+import {formatWallet, money, resetCountdown, rowValue, windowLabel, windowsOf} from './format.js';
 
 const h = React.createElement;
 
-const NS = 'deepseek-balance-indicator';
-const ROUTE = '/__dsh/deepseek-balance';
-const QUERY_ROOT = ['dsh-balance-indicator', 'balance'];
-const POLL_MS = 60_000;
-const STALE_MS = 20_000;
-const GC_MS = 5 * 60_000;
-const USAGE_FALLBACK = 'https://platform.deepseek.com/usage';
+const PROVIDERS = [
+  {id: 'openai', name: 'OpenAI', route: '/__dsh/chatgpt', headers: {'x-dsh-chatgpt': '1'}, manage: 'https://chatgpt.com/codex/settings/usage'},
+  {id: 'claude', name: 'Claude', route: '/__dsh/claude', headers: {'x-dsh-claude': '1'}, manage: 'https://claude.ai/settings/usage'},
+  {id: 'deepseek', name: 'DeepSeek', route: '/__dsh/deepseek-balance', headers: {}, manage: 'https://platform.deepseek.com/usage'},
+];
 
-const EN = {
-  loading: 'Balance…',
-  loadingTitle: 'Reading your DeepSeek Platform balance…',
-  signedOut: 'Sign in',
-  signedOutTitle: 'Sign in to DeepSeek in Settings → Account to see your remaining balance.',
-  signedOutAria: 'DeepSeek balance unavailable: not signed in.',
-  failed: 'Balance unavailable',
-  failedShort: 'Unavailable',
-  failedTitle: 'Could not read your DeepSeek balance. Select to retry.',
-  failedAria: 'DeepSeek balance unavailable. Select to retry.',
-  label: 'DeepSeek balance',
-  bonus: 'Bonus balance',
-  empty: '—',
-  updated: 'Updated {time}',
-  openUsage: 'Select to open platform.deepseek.com/usage.',
-  readyAria: 'DeepSeek balance {amount}. Select to open usage in a new tab.',
-  refresh: 'Refresh balance',
-  refreshing: 'Refreshing balance…',
-};
-
-const ZH = {
-  loading: '余额…',
-  loadingTitle: '正在读取 DeepSeek 平台余额…',
-  signedOut: '未登录',
-  signedOutTitle: '在“设置 → 账户”中登录 DeepSeek 后即可查看剩余余额。',
-  signedOutAria: 'DeepSeek 余额不可用：尚未登录。',
-  failed: '余额不可用',
-  failedShort: '不可用',
-  failedTitle: '无法读取 DeepSeek 余额。点击重试。',
-  failedAria: 'DeepSeek 余额不可用。点击重试。',
-  label: 'DeepSeek 余额',
-  bonus: '赠送余额',
-  empty: '—',
-  updated: '更新于 {time}',
-  openUsage: '点击打开 platform.deepseek.com/usage。',
-  readyAria: 'DeepSeek 余额 {amount}。点击在新标签页中打开用量页面。',
-  refresh: '刷新余额',
-  refreshing: '正在刷新余额…',
-};
-
-const STYLES = `
-.dsh-balance-seat {
-  box-sizing: border-box;
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  max-width: 100%;
-  height: 42px;
-  margin: 8px 0 0;
-}
-.dsh-balance-pill {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-  height: 42px;
-  margin: 0;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary, #b4b4b4);
-  font: inherit;
-  font-size: 14px;
-  line-height: 20px;
-  white-space: nowrap;
-}
-.dsh-balance-pill svg {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-}
-button.dsh-balance-pill {
-  cursor: pointer;
-}
-button.dsh-balance-pill:hover {
-  background: transparent;
-}
-button.dsh-balance-pill:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 1px;
-}
-.dsh-balance-pill[data-phase='signed-out'],
-.dsh-balance-pill[data-phase='loading'],
-.dsh-balance-pill[data-phase='failed'] {
-  color: var(--dsw-alias-label-tertiary);
-}
-.dsh-balance-amount {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
-.dsh-balance-refresh {
-  box-sizing: border-box;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary);
-  cursor: pointer;
-}
-.dsh-balance-refresh:hover {
-  background: transparent;
-  color: var(--dsw-alias-label-primary);
-}
-.dsh-balance-refresh:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 1px;
-}
-.dsh-balance-refresh svg {
-  flex: none;
-  width: 16px;
-  height: 16px;
-}
-.dsh-balance-refresh[data-spinning='true'] svg {
-  animation: dsh-balance-spin 900ms linear infinite;
-}
-@keyframes dsh-balance-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .dsh-balance-refresh[data-spinning='true'] svg {
-    animation: none;
-  }
-}
-`;
-
-function ensureStyles() {
-  if (typeof document === 'undefined') return () => {};
-  const style = document.createElement('style');
-  style.dataset.dshDeepseekBalance = '';
-  style.textContent = STYLES;
-  document.head.appendChild(style);
-  return () => {
-    style.remove();
-  };
+const ICON_COLOR = '#9a9a9a';
+const TEXT_COLOR = '#d0d0d0';
+const MUTED_COLOR = '#8a8a8a';
+const ROW_GLASS = 'linear-gradient(180deg, rgba(255,255,255,0.075) 0%, rgba(255,255,255,0.025) 100%)';
+const ROW_GLASS_HOVER = 'linear-gradient(180deg, rgba(255,255,255,0.11) 0%, rgba(255,255,255,0.045) 100%)';
+function openaiIcon() {
+  return h('svg', {width: 22, height: 22, viewBox: '0 0 21 21', fill: 'currentColor', 'aria-hidden': true, style: {display: 'block', color: ICON_COLOR}},
+    h('path', {d: paths.openai}));
 }
 
-function activeLocale(clientCtx) {
-  try {
-    const locale = clientCtx?.locale?.getSnapshot?.().active;
-    if (typeof locale === 'string' && locale.length > 0) return locale;
-  } catch {
-    // Fall through to English when the locale service is unavailable.
-  }
-  return 'en';
+function claudeIcon() {
+  return h('svg', {width: 22, height: 22, viewBox: '0 0 22 22', fill: 'none', 'aria-hidden': true, style: {display: 'block', color: ICON_COLOR}},
+    h('g', {stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round'},
+      h('path', {d: 'M11 3.5V18.5'}),
+      h('path', {d: 'M4.5 7.25 17.5 14.75'}),
+      h('path', {d: 'M17.5 7.25 4.5 14.75'})));
 }
 
-function readClientVersion() {
-  try {
-    const version = window.__DSH_BOOT__?.release?.version;
-    if (typeof version === 'string' && version.length > 0) return version;
-  } catch {
-    // Older shells have no boot manifest; the Host falls back to Electron.
-  }
-  return '';
+function deepseekIcon() {
+  return h('svg', {width: 22, height: 22, viewBox: '145.467 11.5215 23.16 17.0435', fill: 'currentColor', 'aria-hidden': true, style: {display: 'block', color: ICON_COLOR}},
+    h('path', {d: paths.deepseek}));
 }
 
-function timezoneOffsetSeconds() {
-  return -new Date().getTimezoneOffset() * 60;
+function refreshIcon() {
+  return h('svg', {width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: {display: 'block'}},
+    h('path', {d: 'M13 8a5 5 0 1 1-1.6-3.7', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round'}),
+    h('path', {d: 'M13.2 2.6v3.2H10', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round'}));
 }
 
-function currencySymbol(currency) {
-  if (currency === 'CNY') return '¥';
-  if (currency === 'USD') return '$';
-  return `${currency} `;
-}
-
-function formatAmount(wallet, lang) {
-  const value = Number(wallet.balance);
-  if (!Number.isFinite(value)) return `${wallet.balance} ${wallet.currency}`;
-  let text;
-  try {
-    text = new Intl.NumberFormat(lang, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    text = value.toFixed(2);
-  }
-  return `${currencySymbol(wallet.currency)}${text}`;
-}
-
-function formatTime(at, lang) {
-  try {
-    return new Date(at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return new Date(at).toLocaleTimeString();
-  }
-}
-
-function walletList(data, key) {
-  const list = data?.[key];
-  if (!Array.isArray(list)) return [];
-  return list.filter(
-    (wallet) =>
-      wallet !== null &&
-      typeof wallet === 'object' &&
-      typeof wallet.currency === 'string' &&
-      typeof wallet.balance === 'string',
-  );
-}
-
-function primaryWallet(data, lang) {
-  const wallets = walletList(data, 'wallets');
-  if (wallets.length === 0) return null;
-  const preferred = /^zh/i.test(lang) ? 'CNY' : 'USD';
-  return wallets.find((wallet) => wallet.currency === preferred) ?? wallets[0];
-}
-
-function tooltip(t, state, lang) {
-  if (state.phase === 'loading') return t('loadingTitle');
-  if (state.phase === 'signed-out') return t('signedOutTitle');
-  if (state.phase !== 'ready') return t('failedTitle');
-  const lines = [t('label')];
-  for (const wallet of walletList(state.data, 'wallets')) {
-    lines.push(`${formatAmount(wallet, lang)} ${wallet.currency}`);
-  }
-  const bonus = walletList(state.data, 'bonusWallets').filter((wallet) => Number(wallet.balance) > 0);
-  if (bonus.length > 0) {
-    lines.push(t('bonus'));
-    for (const wallet of bonus) {
-      lines.push(`${formatAmount(wallet, lang)} ${wallet.currency}`);
-    }
-  }
-  if (typeof state.data?.fetchedAt === 'number') {
-    lines.push(t('updated', { time: formatTime(state.data.fetchedAt, lang) }));
-  }
-  lines.push(t('openUsage'));
-  return lines.join('\n');
-}
-
-async function requestBalance(signal, force, clientCtx) {
-  const url = new URL(ROUTE, window.location.origin);
-  url.searchParams.set('locale', activeLocale(clientCtx));
-  url.searchParams.set('tz', String(timezoneOffsetSeconds()));
-  const version = readClientVersion();
-  if (version !== '') url.searchParams.set('v', version);
-  if (force) url.searchParams.set('refresh', '1');
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: { accept: 'application/json' },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal,
-  });
-  let body;
-  try {
-    body = await response.json();
-  } catch {
-    throw new Error('The balance endpoint returned an unreadable response.');
-  }
-  if (!response.ok || body === null || body.ok !== true) {
-    throw new Error('The balance request failed.');
-  }
-  return body;
-}
-
-function balancePhase(body) {
-  return body?.status === 'ready' || body?.status === 'signed-out' ? body.status : 'failed';
-}
-
-/**
- * One cache entry per language and timezone. A successful response carrying a
- * `failed` status stays data (not an error) so the previous amount can keep
- * rendering while the Host retries on the next poll.
- */
-function useBalanceQuery(clientCtx, lang, forceRef) {
-  return useQuery({
-    queryKey: [...QUERY_ROOT, lang, timezoneOffsetSeconds()],
-    queryFn: ({ signal }) => {
-      const force = forceRef.current;
-      forceRef.current = false;
-      return requestBalance(signal, force, clientCtx);
-    },
-    staleTime: STALE_MS,
-    gcTime: GC_MS,
-    refetchInterval: POLL_MS,
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
-    retry: false,
-    placeholderData: (previous) => previous,
-  });
-}
-
-function DeepSeekIcon() {
- return h('svg',{viewBox:'145.467 11.5215 23.16 17.0435',fill:'currentColor',stroke:'none','aria-hidden':true,style:{width:22,height:22,color:'inherit'}},h('path',{d:"M168.384 12.9517C168.138 12.8317 168.033 13.0607 167.889 13.1767C167.84 13.2142 167.799 13.2632 167.757 13.3082C167.399 13.6912 166.98 13.9427 166.433 13.9127C165.632 13.8677 164.949 14.1192 164.345 14.7312C164.217 13.9767 163.79 13.5262 163.141 13.2372C162.802 13.0872 162.458 12.9367 162.22 12.6102C162.054 12.3776 162.009 12.1186 161.926 11.8631C161.873 11.7091 161.82 11.5516 161.643 11.5251C161.45 11.4951 161.375 11.6566 161.299 11.7916C160.997 12.3436 160.88 12.9517 160.892 13.5677C160.918 14.9532 161.503 16.0568 162.666 16.8418C162.798 16.9318 162.832 17.0218 162.79 17.1533C162.711 17.4238 162.617 17.6863 162.534 17.9568C162.481 18.1293 162.402 18.1673 162.217 18.0918C161.579 17.8253 161.028 17.4308 160.541 16.9543C159.714 16.1548 158.967 15.2722 158.035 14.5812C157.816 14.4197 157.597 14.2697 157.37 14.1267C156.419 13.2032 157.495 12.4446 157.744 12.3546C158.004 12.2606 157.834 11.9376 156.993 11.9416C156.151 11.9451 155.381 12.2271 154.4 12.6027C154.256 12.6592 154.105 12.7002 153.951 12.7342C153.06 12.5652 152.135 12.5277 151.169 12.6367C149.35 12.8392 147.897 13.6992 146.829 15.1672C145.546 16.9318 145.244 18.9368 145.613 21.0279C146.002 23.232 147.127 25.0565 148.855 26.4831C150.648 27.9621 152.713 28.6871 155.068 28.5481C156.499 28.4656 158.091 28.2741 159.888 26.7536C160.341 26.9791 160.816 27.0691 161.605 27.1366C162.212 27.1931 162.797 27.1066 163.25 27.0126C163.96 26.8626 163.911 26.2056 163.654 26.0851C161.575 25.1165 162.031 25.5105 161.616 25.1915C162.673 23.9415 164.287 21.7194 164.785 18.6938C164.834 18.3598 164.896 17.8893 164.889 17.6188C164.885 17.4538 164.923 17.3898 165.111 17.3708C165.632 17.3108 166.138 17.1683 166.603 16.9128C167.95 16.1768 168.494 14.9677 168.622 13.5187C168.641 13.2972 168.618 13.0682 168.384 12.9517ZM156.642 25.9951C154.626 24.4105 153.649 23.889 153.245 23.9115C152.868 23.934 152.936 24.366 153.019 24.6475C153.106 24.9255 153.219 25.117 153.377 25.361C153.487 25.5225 153.562 25.7625 153.268 25.9431C152.619 26.3446 151.49 25.808 151.437 25.7815C150.124 25.008 149.025 23.987 148.251 22.5905C147.504 21.2464 147.07 19.8044 146.998 18.2653C146.979 17.8938 147.089 17.7623 147.459 17.6948C147.946 17.6048 148.448 17.5858 148.934 17.6573C150.992 17.9578 152.743 18.8773 154.211 20.3344C155.049 21.1639 155.683 22.1554 156.336 23.124C157.03 24.1525 157.777 25.1325 158.729 25.9361C159.065 26.2176 159.333 26.4316 159.589 26.5896C158.816 26.6761 157.525 26.6946 156.642 25.9961V25.9951ZM157.608 19.7814C157.608 19.6164 157.74 19.4849 157.906 19.4849C157.943 19.4849 157.977 19.4924 158.008 19.5034C158.049 19.5184 158.087 19.5409 158.117 19.5749C158.17 19.6274 158.2 19.7024 158.2 19.7814C158.2 19.9464 158.068 20.0779 157.902 20.0779C157.736 20.0779 157.608 19.9464 157.608 19.7814ZM160.608 21.3204C160.416 21.3994 160.223 21.4669 160.038 21.4744C159.751 21.4894 159.438 21.3729 159.268 21.2304C159.004 21.0089 158.815 20.8849 158.736 20.4984C158.702 20.3334 158.721 20.0779 158.751 19.9314C158.819 19.6159 158.744 19.4134 158.521 19.2294C158.34 19.0793 158.11 19.0378 157.857 19.0378C157.762 19.0378 157.676 18.9963 157.611 18.9628C157.506 18.9103 157.419 18.7788 157.502 18.6173C157.528 18.5648 157.657 18.4373 157.687 18.4148C158.03 18.2193 158.426 18.2833 158.793 18.4298C159.132 18.5688 159.389 18.8238 159.759 19.1844C160.136 19.6199 160.204 19.7399 160.419 20.0669C160.589 20.3224 160.744 20.5849 160.85 20.8854C160.914 21.0729 160.831 21.2264 160.608 21.3204Z",fill:'currentColor',stroke:'none'}));
-}
-
-function RefreshIcon() {
-  return h(
-    'svg',
-    {
-      viewBox: '0 0 16 16',
-      fill: 'none',
+function chevron(direction = 'right') {
+  return h('svg', {width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: {display: 'block', color: '#707070', flexShrink: 0}},
+    h('path', {
+      d: direction === 'right' ? 'M6 3.5 10.5 8 6 12.5' : 'M10 3.5 5.5 8l4.5 4.5',
       stroke: 'currentColor',
-      strokeWidth: 1.25,
+      strokeWidth: 1.6,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-    h('path', { d: 'M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33' }),
-    h('path', { d: 'M14 2v3.33h-3.33' }),
-  );
+    }));
 }
 
-function BalanceIndicator(props) {
-  const { t, clientCtx } = props;
-  const lang = activeLocale(clientCtx);
-  const forceRef = React.useRef(false);
-  const query = useBalanceQuery(clientCtx, lang, forceRef);
-  const data = query.data ?? null;
-  const phase = data === null ? (query.isError ? 'failed' : 'loading') : balancePhase(data);
-  const state = { phase, data };
+function walletIcon() {
+  return h('svg', {width: 22, height: 22, viewBox: '0 0 22 22', fill: 'currentColor', 'aria-hidden': true, style: {display: 'block', color: 'inherit'}},
+    h('rect', {x: 3, y: 4.6, width: 16, height: 3.6, rx: 1.8}),
+    h('rect', {x: 3, y: 9.2, width: 16, height: 3.6, rx: 1.8}),
+    h('rect', {x: 3, y: 13.8, width: 16, height: 3.6, rx: 1.8}));
+}
 
-  const wallet = primaryWallet(data, lang);
-  const amount = wallet === null ? null : formatAmount(wallet, lang);
-  let text;
-  if (phase === 'ready') text = amount ?? t('empty');
-  else if (phase === 'signed-out') text = t('signedOut');
-  else if (phase === 'failed') text = t('failedShort');
-  else text = t('loading');
+async function loadProvider(provider, force) {
+  if (provider.id === 'deepseek') {
+    const query = `?v=1.0.0&locale=en&tz=0${force ? '&refresh=1' : ''}`;
+    const res = await fetch(`${provider.route}${query}`, {headers: provider.headers, credentials: 'same-origin'});
+    if (!res.ok) throw Error();
+    const data = await res.json();
+    return {
+      status: data.status === 'failed' ? 'unavailable' : data.status,
+      wallets: data.wallets || [],
+      bonusWallets: data.bonusWallets || [],
+      links: data.links || {},
+      fetchedAt: data.fetchedAt ?? null,
+    };
+  }
+  const res = await fetch(`${provider.route}?usage=1${force ? '&refresh=1' : ''}`, {headers: provider.headers, credentials: 'same-origin'});
+  if (!res.ok) throw Error();
+  return res.json();
+}
 
-  let ariaLabel;
-  if (phase === 'ready') ariaLabel = t('readyAria', { amount: amount ?? t('empty') });
-  else if (phase === 'signed-out') ariaLabel = t('signedOutAria');
-  else if (phase === 'failed') ariaLabel = t('failedAria');
-  else ariaLabel = t('loadingTitle');
+const rowBase = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: 10,
+  width: '100%',
+  height: 32,
+  padding: '0 8px',
+  boxSizing: 'border-box',
+  border: '1px solid rgba(255,255,255,0.09)',
+  borderRadius: 14,
+  background: ROW_GLASS,
+  backdropFilter: 'blur(12px) saturate(160%)',
+  WebkitBackdropFilter: 'blur(12px) saturate(160%)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -1px 0 rgba(0,0,0,0.18), 0 1px 2px rgba(0,0,0,0.25)',
+  color: TEXT_COLOR,
+  font: 'inherit',
+  cursor: 'pointer',
+  textAlign: 'left',
+  marginTop: 6,
+};
 
-  const interactive = phase === 'ready' || phase === 'failed';
-  const onClick = () => {
-    if (phase === 'ready') {
-      const usageUrl = data?.links?.usageUrl;
-      window.open(typeof usageUrl === 'string' && usageUrl !== '' ? usageUrl : USAGE_FALLBACK, '_blank', 'noopener,noreferrer');
+const staticRow = {...rowBase, cursor: 'default'};
+
+function Balances(props) {
+  const [data, setData] = React.useState({});
+  const [busy, setBusy] = React.useState(false);
+  const [detail, setDetail] = React.useState(null);
+  const [anchor, setAnchor] = React.useState({left: 12, bottom: 60});
+  const popover = React.useRef(null);
+  const card = React.useRef(null);
+
+  const load = React.useCallback(async (force = false) => {
+    setBusy(true);
+    setData((current) => {
+      const next = {...current};
+      for (const provider of PROVIDERS) if (!next[provider.id]) next[provider.id] = {status: 'loading'};
+      return next;
+    });
+    try {
+      const results = await Promise.all(PROVIDERS.map(async (provider) => {
+        try {
+          return [provider.id, await loadProvider(provider, force)];
+        } catch {
+          return [provider.id, {status: 'unavailable'}];
+        }
+      }));
+      setData(Object.fromEntries(results));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (props?.wide === false) return;
+    load();
+    const timer = setInterval(() => load(true), 60_000);
+    return () => clearInterval(timer);
+  }, [load, props?.wide]);
+
+  React.useEffect(() => {
+    if (detail === null) return;
+    const dismiss = (event) => {
+      if (popover.current?.contains(event.target)) return;
+      // Rows live in the card; their own click toggles the dialog.
+      if (card.current?.contains(event.target)) return;
+      setDetail(null);
+    };
+    const key = (event) => { if (event.key === 'Escape') setDetail(null); };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', key);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', key);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [detail]);
+
+  if (props?.wide === false) return null;
+
+  const headerButton = {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 24,
+    height: 24,
+    padding: 0,
+    border: 0,
+    borderRadius: 8,
+    background: 'transparent',
+    color: MUTED_COLOR,
+    cursor: 'pointer',
+  };
+
+  const openDetail = (provider, event) => {
+    if (detail === provider.id) {
+      setDetail(null);
       return;
     }
-    forceRef.current = true;
-    query.refetch();
+    const rect = event.currentTarget.getBoundingClientRect();
+    setAnchor({
+      left: Math.max(10, Math.min(rect.left, window.innerWidth - 350)),
+      bottom: window.innerHeight - rect.top + 8,
+    });
+    setDetail(provider.id);
   };
 
-  const refreshBusy = query.isFetching;
-  const refreshLabel = refreshBusy ? t('refreshing') : t('refresh');
-  const onRefresh = () => {
-    // Always flag the next query run as forced. If a poll is already in
-    // flight, refetch() cancels it and starts a fresh read, so a manual click
-    // is never dropped and never returns the Host's cached amount.
-    forceRef.current = true;
-    query.refetch();
-  };
+  const selected = detail === null ? null : PROVIDERS.find((provider) => provider.id === detail);
 
-  const pillProps = {
-    className: 'dsh-balance-pill',
-    'data-phase': phase,
-    title: tooltip(t, state, lang),
-    'aria-label': ariaLabel,
-  };
-  if (refreshBusy) pillProps['aria-busy'] = 'true';
-  if (interactive) {
-    pillProps.type = 'button';
-    pillProps.onClick = onClick;
-  }
-
-  return h(
-    'span',
-    { className: 'dsh-balance-seat' },
-    h(interactive ? 'button' : 'span', pillProps, h(DeepSeekIcon), h('span', { className: 'dsh-balance-amount' }, text)),
-    h(
-      'button',
-      {
-        type: 'button',
-        className: 'dsh-balance-refresh',
-        'data-spinning': refreshBusy ? 'true' : undefined,
-        'aria-busy': refreshBusy ? 'true' : undefined,
-        'aria-label': refreshLabel,
-        title: refreshLabel,
-        onClick: onRefresh,
-      },
-      h(RefreshIcon),
-    ),
-  );
-}
-
-/**
- * The sidebar footer renders one row shared with the shipped Plugins launcher.
- * The rail (56px) cannot host a second action beside it, so the balance only
- * renders while the sidebar is wide; the cached query survives the collapse.
- */
-function BalanceSlot(props) {
-  const { wide, clientCtx, queryClient } = props;
-  if (!wide) return null;
-  return h(
-    QueryClientProvider,
-    { client: queryClient },
-    h(BalanceIndicator, { ...props, clientCtx }),
-  );
-}
-
-export const inject = ['slots', 'locale'];
-
-export function apply(ctx) {
-  const queryClient = new QueryClient({
-    // The query owns its polling and refetch behavior; the client only stops
-    // React Query's default exponential retry from delaying the honest
-    // failure state.
-    defaultOptions: { queries: { retry: false } },
-  });
-  const Balance = (props) => h(BalanceSlot, { ...props, clientCtx: ctx, queryClient });
-
-  ctx.effect(() => ensureStyles(), 'deepseek-balance: styles');
-  ctx.effect(() => ctx.locale.register(NS, 'en', EN), 'deepseek-balance: en locale');
-  ctx.effect(() => ctx.locale.register(NS, 'zh', ZH), 'deepseek-balance: zh locale');
-  ctx.effect(
-    () => () => {
-      // Drops cached balances and stops every observer's poll timer on dispose.
-      queryClient.clear();
+  return h('section', {
+    ref: card,
+    'aria-label': 'Balances',
+    style: {
+      flex: '1 1 auto',
+      minWidth: 0,
+      boxSizing: 'border-box',
+      margin: '8px 8px 2px',
+      color: TEXT_COLOR,
+      fontFamily: 'inherit',
     },
-    'deepseek-balance: query cache',
-  );
+  },
+  h('div', {style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', margin: '0 8px 6px'}},
+    h('span', {style: {lineHeight: '20px', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-tertiary)'}}, 'Balances'),
+    h('button', {
+      type: 'button',
+      title: 'Refresh balances',
+      'aria-label': 'Refresh balances',
+      onClick: () => load(true),
+      style: {...headerButton, opacity: busy ? 0.45 : 1, pointerEvents: busy ? 'none' : 'auto'},
+    }, refreshIcon())),
+  ...PROVIDERS.map((provider, index) => {
+    const entry = data[provider.id] || {status: 'loading'};
+    return h('button', {
+      key: provider.id,
+      type: 'button',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': detail === provider.id,
+      onClick: (event) => openDetail(provider, event),
+      onMouseEnter: (event) => { event.currentTarget.style.background = ROW_GLASS_HOVER; },
+      onMouseLeave: (event) => { event.currentTarget.style.background = ROW_GLASS; },
+      style: {...rowBase, marginTop: index === 0 ? 4 : 6},
+    },
+    h('span', {style: {display: 'flex', alignItems: 'center', gap: 8, minWidth: 0}},
+      h('span', {style: {display: 'flex', width: 20, height: 20}}, providerIcon(provider)),
+      h('span', {style: {fontSize: 14, color: TEXT_COLOR}}, provider.name)),
+    h('span', {style: {display: 'flex', alignItems: 'center', gap: 4}},
+      h('span', {style: {fontSize: 14, color: TEXT_COLOR, fontVariantNumeric: 'tabular-nums'}}, rowValue(provider.id, entry)),
+      chevron('right')));
+  }),
+  selected && createPortal(h('section', {
+    ref: popover,
+    role: 'dialog',
+    'aria-label': `${selected.name} usage`,
+    style: {
+      position: 'fixed',
+      ...anchor,
+      width: 320,
+      maxWidth: 'calc(100vw - 20px)',
+      maxHeight: '70vh',
+      overflowY: 'auto',
+      boxSizing: 'border-box',
+      padding: '12px 14px 10px',
+      borderRadius: 16,
+      border: '1px solid var(--dsw-alias-border-l1, #454545)',
+      background: '#242424',
+      color: TEXT_COLOR,
+      boxShadow: '0 8px 30px #0003',
+      zIndex: 2000,
+      fontFamily: 'inherit',
+    },
+  },
+  h('div', {style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10}},
+    h('span', {style: {display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: TEXT_COLOR}},
+      h('span', {style: {display: 'flex', width: 20, height: 20}}, providerIcon(selected)),
+      h('span', null, selected.name)),
+    h('button', {
+      type: 'button',
+      title: 'Close',
+      'aria-label': 'Close',
+      onClick: () => setDetail(null),
+      style: headerButton,
+    }, closeIcon())),
+  h(ProviderDetail, {provider: selected, entry: data[selected.id] || {status: 'loading'}, onRefresh: () => load(true)})), document.body));
+}
+
+function closeIcon() {
+  return h('svg', {width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: {display: 'block'}},
+    h('path', {d: 'M4 4l8 8M12 4l-8 8', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round'}));
+}
+
+function providerIcon(provider) {
+  if (provider.id === 'openai') return openaiIcon();
+  if (provider.id === 'claude') return claudeIcon();
+  return deepseekIcon();
+}
+
+function ProviderDetail({provider, entry, onRefresh}) {
+  if (provider.id === 'deepseek') {
+    return h(DeepSeekDetail, {entry: entry || {status: 'loading'}, links: entry?.links});
+  }
+  return h(PlanDetail, {provider, entry: entry || {status: 'loading'}, onRefresh});
+}
+
+function StatusLine({entry}) {
+  if (entry.status === 'loading' || !entry.status) return h('p', {style: {margin: '10px 0 0', color: MUTED_COLOR}}, 'Loading…');
+  if (entry.status === 'signed-out') return h('p', {style: {margin: '10px 0 0', color: MUTED_COLOR}}, 'Not signed in.');
+  if (entry.status === 'expired') return h('p', {style: {margin: '10px 0 0', color: MUTED_COLOR}}, 'Sign-in expired.');
+  if (entry.status === 'unavailable') return h('p', {style: {margin: '10px 0 0', color: MUTED_COLOR}}, 'Usage unavailable. Try again shortly.');
+  return null;
+}
+
+function WindowList({windows}) {
+  if (!windows.length) return h('p', {style: {margin: '10px 0 0', color: MUTED_COLOR}}, 'No usage windows reported for this account.');
+  return h('div', {style: {marginTop: 8}},
+    ...windows.map((window) => h('div', {
+      key: `${window.id ?? window.durationMinutes}-${window.label ?? ''}`,
+      style: {...staticRow, height: 'auto', padding: '10px 12px', flexDirection: 'column', alignItems: 'stretch', gap: 2},
+    },
+    h('div', {style: {display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 14}},
+      h('span', {style: {color: TEXT_COLOR}}, `${windowLabel(window)} limit`),
+      h('span', {style: {color: TEXT_COLOR, fontVariantNumeric: 'tabular-nums'}}, `${Math.round(window.remainingPercent)}% left`)),
+    window.resetsAt && h('div', {style: {fontSize: 12, color: MUTED_COLOR}}, resetCountdown(window.resetsAt)))));
+}
+
+function PlanDetail({provider, entry, onRefresh}) {
+  const [auth, setAuth] = React.useState({status: 'idle', notices: [], prompt: undefined, error: '', value: ''});
+
+  const post = async (action, value) => {
+    const res = await fetch(provider.route, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', ...provider.headers},
+      credentials: 'same-origin',
+      body: JSON.stringify({action, value}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error || 'Sign-in failed');
+    return data;
+  };
+
+  const startLogin = async () => {
+    setAuth((current) => ({...current, status: 'starting', error: ''}));
+    try {
+      const next = await post('login');
+      setAuth((current) => ({...current, status: next.status || 'pending', notices: next.notices || [], prompt: next.prompt}));
+    } catch (error) {
+      setAuth((current) => ({...current, status: 'idle', error: error.message}));
+    }
+  };
+  const cancelLogin = async () => {
+    try { await post('cancel'); } catch {}
+    setAuth((current) => ({...current, status: 'idle', prompt: undefined, error: ''}));
+  };
+  const answerLogin = async (event) => {
+    event.preventDefault();
+    const value = auth.value;
+    setAuth((current) => ({...current, error: '', value: ''}));
+    try {
+      const next = await post('answer', value);
+      setAuth((current) => ({...current, status: next.status || 'pending', notices: next.notices || [], prompt: next.prompt}));
+    } catch (error) {
+      setAuth((current) => ({...current, error: error.message}));
+    }
+  };
+
+  React.useEffect(() => {
+    if (auth.status !== 'pending') return;
+    let active = true;
+    const tick = async () => {
+      try {
+        const res = await fetch(provider.route, {headers: provider.headers, credentials: 'same-origin'});
+        if (!res.ok) throw Error();
+        const next = await res.json();
+        if (!active) return;
+        if (next.status === 'pending') {
+          setAuth((value) => ({...value, notices: next.notices || [], prompt: next.prompt}));
+        } else if (next.status === 'authorized') {
+          setAuth((value) => ({...value, status: 'idle', prompt: undefined, notices: [], error: ''}));
+          onRefresh();
+        } else if (next.status === 'cancelled') {
+          setAuth((value) => ({...value, status: 'idle', prompt: undefined, notices: [], error: 'Sign-in was cancelled.'}));
+        } else {
+          setAuth((value) => ({...value, status: 'idle', prompt: undefined, notices: [], error: next.error || 'Sign-in did not complete. Try again.'}));
+        }
+      } catch {}
+    };
+    tick();
+    const timer = setInterval(tick, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [auth.status, provider.route, onRefresh]);
+
+  const windows = windowsOf(entry);
+  const canSignIn = entry.status === 'signed-out' || entry.status === 'expired';
+  const link = {
+    display: 'block',
+    padding: '6px 0',
+    fontSize: 14,
+    lineHeight: '22px',
+    color: MUTED_COLOR,
+    textDecoration: 'none',
+  };
+
+  return h('div', null,
+    h(StatusLine, {entry}),
+    auth.error && h('p', {role: 'alert', style: {margin: '8px 0 0', fontSize: 13, color: '#e5a145'}}, auth.error),
+    canSignIn && h(LoginFlow, {
+      auth,
+      onStart: startLogin,
+      onCancel: cancelLogin,
+      onAnswer: answerLogin,
+      onValue: (value) => setAuth((current) => ({...current, value})),
+      label: entry.status === 'expired' ? 'Sign in again' : 'Sign in',
+    }),
+    windows.length > 0 && h(WindowList, {windows}),
+    h('div', {style: {height: 1, background: 'var(--dsw-alias-border-l1, #3a3a3a)', margin: '12px 0'}}),
+    h('a', {href: provider.manage, target: '_blank', rel: 'noopener noreferrer', style: link}, 'Manage usage'));
+}
+
+function DeepSeekDetail({entry}) {
+  const wallets = entry.wallets || [];
+  const bonus = (entry.bonusWallets || []).filter((wallet) => Number(wallet.balance) > 0);
+  const links = entry.links || {};
+  const link = {
+    display: 'block',
+    padding: '6px 0',
+    fontSize: 14,
+    lineHeight: '22px',
+    color: MUTED_COLOR,
+    textDecoration: 'none',
+  };
+  return h('div', null,
+    h(StatusLine, {entry}),
+    wallets.length > 0 && h('div', {style: {marginTop: 8}},
+      ...wallets.map((wallet) => h('div', {key: wallet.currency, style: {...staticRow, cursor: 'default'}},
+        h('span', {style: {fontSize: 14, color: MUTED_COLOR}}, wallet.currency),
+        h('span', {style: {fontSize: 15, color: TEXT_COLOR, fontVariantNumeric: 'tabular-nums'}}, formatWallet(wallet.currency, wallet.balance)))),
+      ...bonus.map((wallet) => h('div', {key: `bonus-${wallet.currency}`, style: {...staticRow, cursor: 'default'}},
+        h('span', {style: {fontSize: 14, color: MUTED_COLOR}}, `Bonus ${wallet.currency}`),
+        h('span', {style: {fontSize: 15, color: TEXT_COLOR, fontVariantNumeric: 'tabular-nums'}}, formatWallet(wallet.currency, wallet.balance))))),
+    entry.fetchedAt && h('p', {style: {margin: '10px 0 0', fontSize: 12, color: MUTED_COLOR}}, `Updated ${new Date(entry.fetchedAt).toLocaleTimeString()}`),
+    h('div', {style: {height: 1, background: 'var(--dsw-alias-border-l1, #3a3a3a)', margin: '12px 0'}}),
+    h('a', {href: links.usageUrl || 'https://platform.deepseek.com/usage', target: '_blank', rel: 'noopener noreferrer', style: link}, 'Manage usage'),
+    links.topUpUrl && h('a', {href: links.topUpUrl, target: '_blank', rel: 'noopener noreferrer', style: link}, 'Top up'));
+}
+
+function LoginFlow({auth, onStart, onCancel, onAnswer, onValue, label}) {
+  const button = {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: 32,
+    marginTop: 10,
+    padding: '0 12px',
+    border: '1px solid var(--dsw-alias-border-l1, #454545)',
+    borderRadius: 8,
+    background: 'transparent',
+    color: TEXT_COLOR,
+    font: 'inherit',
+    fontSize: 13,
+    cursor: 'pointer',
+  };
+  const field = {
+    width: '100%',
+    boxSizing: 'border-box',
+    marginTop: 6,
+    padding: '7px 10px',
+    borderRadius: 8,
+    border: '1px solid var(--dsw-alias-border-l1, #454545)',
+    background: 'transparent',
+    color: TEXT_COLOR,
+    font: 'inherit',
+    fontSize: 13,
+  };
+  if (auth.status === 'idle') return h('button', {type: 'button', style: button, onClick: onStart}, label);
+  return h('div', {style: {marginTop: 10, fontSize: 13, lineHeight: '19px', color: MUTED_COLOR}},
+    auth.status === 'starting' && h('p', {style: {margin: 0}}, 'Starting sign-in…'),
+    ...auth.notices.map((notice, index) => h('div', {key: index, style: {marginTop: 6}},
+      (notice.message || notice.instructions) && h('div', null, notice.message || notice.instructions),
+      notice.code && h('pre', {
+        style: {margin: '6px 0 0', padding: '8px 10px', borderRadius: 8, background: '#00000040', fontSize: 12, lineHeight: '17px', whiteSpace: 'pre-wrap', wordBreak: 'break-all', userSelect: 'all'},
+      }, notice.code),
+      notice.url && /^https:\/\//.test(notice.url) && h('a', {
+        href: notice.url,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        style: {display: 'inline-block', marginTop: 6, color: TEXT_COLOR},
+      }, 'Continue sign-in'))),
+    auth.prompt && h('form', {onSubmit: onAnswer, style: {marginTop: 8}},
+      h('label', {style: {display: 'block'}}, auth.prompt.message),
+      auth.prompt.kind === 'select'
+        ? h('select', {style: field, value: auth.value, onChange: (event) => onValue(event.target.value)},
+          h('option', {value: ''}, 'Choose…'),
+          ...auth.prompt.options.map((option) => h('option', {key: option.id, value: option.id}, option.label)))
+        : h('input', {
+          style: field,
+          type: auth.prompt.kind === 'secret' ? 'password' : 'text',
+          value: auth.value,
+          placeholder: auth.prompt.placeholder,
+          onChange: (event) => onValue(event.target.value),
+          'aria-label': auth.prompt.message,
+        }),
+      h('button', {type: 'submit', style: {...button, height: 30}, disabled: auth.prompt.kind === 'select' && !auth.value}, 'Continue')),
+    h('button', {type: 'button', style: {...button, height: 30}, onClick: onCancel}, 'Cancel'),
+    auth.notices.length > 0 && h('p', {style: {margin: '8px 0 0', fontSize: 12, lineHeight: '17px'}}, 'Finish in the browser, then this panel updates on its own.'));
+}
+
+export const inject = ['slots'];
+export function apply(ctx) {
+  ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+    name: 'sidebar.footer.action',
+    id: 'balances',
+    order: -4,
+  }, Balances));
 }

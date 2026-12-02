@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DeepSeek Balance",
-    "description": "Shows your remaining DeepSeek Platform balance in the left sidebar footer, with bonus credit and a link to usage."
+    "title": "Balances",
+    "description": "DeepSeek balance plus ChatGPT and Claude usage, in one always-visible sidebar card."
   }
 }

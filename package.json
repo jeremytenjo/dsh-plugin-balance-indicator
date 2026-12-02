@@ -1,16 +1,19 @@
 {
   "name": "dsh-plugin-balance-indicator",
-  "version": "1.0.3",
+  "version": "2.0.0",
   "private": false,
   "type": "module",
-  "description": "Shows your remaining DeepSeek platform balance in the DeepSeek Harness sidebar footer.",
+  "description": "DeepSeek balance plus ChatGPT and Claude usage in one sidebar card for DeepSeek Harness.",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
     "deepseek",
     "balance",
-    "usage"
+    "usage",
+    "chatgpt",
+    "claude",
+    "anthropic"
   ],
   "repository": {
     "type": "git",
@@ -28,6 +31,11 @@
   },
   "files": [
     "index.js",
+    "deepseek.js",
+    "chatgpt.js",
+    "chatgpt-usage.js",
+    "claude.js",
+    "claude-usage.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -41,16 +49,15 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
   },
   "devDependencies": {
-    "@tanstack/react-query": "5.104.5",
     "esbuild": "0.25.10"
   },
   "scripts": {
-    "build": "node scripts/build-client.mjs"
+    "build": "node scripts/build-client.mjs",
+    "test": "node --test test/*.test.mjs"
   }
 }
